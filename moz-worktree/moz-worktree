@@ -1,0 +1,413 @@
+#!/usr/bin/env python3
+"""moz-worktree - list, create and delete worktrees of a Firefox checkout and
+its nested comm/ checkout.
+
+Usage:
+  moz-worktree               # list all worktrees of this checkout
+  moz-worktree <name>        # create a new worktree
+  moz-worktree <name> -b     # create a new worktree with the branch <name>
+  moz-worktree -d <name>     # delete a worktree
+  moz-worktree -d <name> -f  # delete it even with uncommitted changes
+
+Works from anywhere inside a Firefox checkout or one of its worktrees, in the
+Firefox repo or in comm/. New worktrees are created next to the checkout you
+are in, as <parent folder>/<name>.
+
+Create:
+  - The Firefox repo, and the nested comm/ repo if the checkout has one,
+    start detached at the tip of the upstream branch the checkout you are in
+    is based on (main, beta, release or esrNNN), freshly fetched.
+  - <name> -b, --create-branch: the repo you are in (Firefox or comm) gets the
+    branch <name>, created at the tip, or the existing branch <name> if it is
+    not checked out in another worktree.
+  - mozconfig is copied over (an absolute $MOZCONFIG is shared instead).
+  - If anything fails, everything created so far is removed again.
+
+List:
+  Shows every worktree with its branches and how far they are behind, marks
+  uncommitted changes, and marks incomplete worktrees (folder gone, comm/ gone
+  but still registered, or broken), which -d cleans up.
+
+Delete:
+  Removes the worktree folder (comm/ included) and its mach state in
+  ~/.mozbuild/srcdirs/. Refuses if a repo has uncommitted changes (untracked
+  files included, ignored ones like objdirs not), or commits on a detached
+  HEAD. -f, --force deletes it anyway (after asking).
+  Branches are never deleted: they belong to the shared repository and stay
+  visible in every other worktree.
+"""
+
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+from moztools import Abort, Git, ask, base_branch, find_root, mozconfig_path, run, say  # noqa: E402
+
+
+# --- checkout --------------------------------------------------------------
+
+
+def has_comm(root):
+    return (root / "comm" / ".git").exists()
+
+
+def is_inside(path, folder):
+    return path == folder or folder in path.parents
+
+
+# --- list ------------------------------------------------------------------
+
+
+def repo_state(path):
+    """What the list shows for one repo of a worktree, plus the reasons it
+    must not be deleted."""
+    git = Git(path)
+    branch = git.branch()
+    upstream, _ = base_branch(git)
+    if upstream:
+        behind = int(git.out("rev-list", "--count", f"HEAD..origin/{upstream}"))
+        where = f"{upstream}, " + (f"{behind} behind" if behind else "on tip")
+    else:
+        where = "no upstream branch found"
+    # Commits on a detached HEAD which are on no branch: lost when it is deleted.
+    lost = branch is None and bool(git.out("rev-list", "-1", "HEAD", "--not", "--branches", "--remotes"))
+    dirty = git.out("status", "--porcelain").splitlines()
+    return {"branch": branch or "detached", "where": where, "lost": lost, "dirty": dirty}
+
+
+def shared_comm(root):
+    """The comm repo all worktrees share (the comm/ of the original
+    checkout), or None if the checkout has none."""
+    original = Git(root).main_worktree()
+    return Git(original / "comm") if (original / "comm" / ".git").is_dir() else None
+
+
+def drop_orphans(git, comm_git):
+    """Silently make the comm repo forget comm worktrees whose folder is gone
+    and whose Firefox worktree git no longer knows either: nothing of them
+    can be used or recovered any more."""
+    if not comm_git:
+        return
+    firefox = {w["path"] for w in git.worktrees()}
+    for w in comm_git.worktrees():
+        if w["prunable"] and w["path"].parent not in firefox:
+            comm_git.forget_worktree(w["path"])
+
+
+# What can be wrong with the comm/ of a worktree.
+COMM_BROKEN = "comm/ is not a working comm worktree"  # files there, git does not know them
+COMM_MISSING = "comm/ is missing"  # still registered, folder gone
+
+
+def comm_check(comm_git, worktree):
+    """Check worktree/comm. Returns (usable, problem): usable is the path if
+    it is a working comm checkout, problem describes what is wrong (or None)."""
+    comm = worktree / "comm"
+    entry = next((w for w in comm_git.worktrees() if w["path"] == comm), None)
+    if (comm / ".git").is_dir():
+        return comm, None  # a repository of its own
+    if (comm / ".git").is_file() and entry and not entry["prunable"]:
+        return comm, None
+    if comm.exists():
+        return None, COMM_BROKEN
+    if entry:
+        return None, COMM_MISSING
+    return None, None  # a Firefox-only worktree
+
+
+def repos_of(worktree, comm_git):
+    """The usable repos of a worktree as (label, path), and what is wrong with
+    its comm/ (or None)."""
+    repos, problem = [("firefox", worktree)], None
+    if comm_git:
+        usable, problem = comm_check(comm_git, worktree)
+        if usable:
+            repos.append(("comm", usable))
+    return repos, problem
+
+
+def warnings(label, state):
+    w = []
+    if state["dirty"]:
+        w.append(f"{label}: {len(state['dirty'])} uncommitted change(s)")
+    if state["lost"]:
+        w.append(f"{label}: commits on a detached HEAD")
+    return w
+
+
+def cmd_list(root):
+    git = Git(root)
+    comm_git = shared_comm(root)
+    drop_orphans(git, comm_git)
+    original = git.main_worktree()
+    parent = root.parent
+    say(f"Worktrees of {original}:")
+    rows = []
+    for wt in git.worktrees():
+        path = wt["path"]
+        name = path.name if path.parent == parent else str(path)
+        original_tag = ", original checkout" if path == original else ""
+        mark = "*" if path == root else " "
+        if wt["prunable"]:
+            rows.append((mark, name, None, ["folder is missing, git still lists it"]))
+            continue
+        repos, warn = [], []
+        if path == original:
+            # Its comm/ is the comm repo itself, not a worktree.
+            usable = [("firefox", path)] + ([("comm", path / "comm")] if comm_git else [])
+            problem = None
+        else:
+            usable, problem = repos_of(path, comm_git)
+        for label, p in usable:
+            state = repo_state(p)
+            repos.append((label, state))
+            warn += warnings(label, state)
+        if problem:
+            warn.append(f"incomplete: {problem}. Run moz-worktree -d {name}")
+        # A broken or missing comm/ still makes it a Firefox + comm worktree.
+        kind = "Firefox + comm" if problem or any(label == "comm" for label, _ in repos) else "Firefox"
+        rows.append((mark, f"{name}  ({kind}{original_tag})", repos, warn))
+
+    width = max((len(s["branch"]) for *_, repos, _ in rows if repos for _, s in repos), default=0)
+    for mark, name, repos, warn in rows:
+        say()
+        say(f"{mark} {name}")
+        for label, state in repos or []:
+            say(f"    {label:<8} {state['branch']:<{width}}  {state['where']}")
+        for w in warn:
+            say(f"    ! {w}")
+    return 0
+
+
+# --- create ----------------------------------------------------------------
+
+
+def cmd_create(root, name, create_branch):
+    if not name or name.startswith("-") or "/" in name or name in (".", ".."):
+        raise Abort(f"invalid name: {name}")
+    target = root.parent / name
+    if target.exists():
+        raise Abort(f"{target} already exists")
+
+    cwd = Path(os.getcwd()).resolve()
+    in_comm = has_comm(root) and is_inside(cwd, root / "comm")
+    repos = [("firefox", Git(root), target)]
+    if has_comm(root):
+        repos.append(("comm", Git(root / "comm"), target / "comm"))
+    work_label = "comm" if in_comm else "firefox"
+    work_git = next(g for label, g, _ in repos if label == work_label)
+
+    drop_orphans(repos[0][1], shared_comm(root))
+    # A worktree folder deleted by hand is still registered with git, which
+    # then refuses to create a worktree there.
+    for _, git, dest in repos:
+        if any(w["path"] == dest for w in git.worktrees()):
+            raise Abort(f"git still lists {dest} as a worktree, run moz-worktree -d {name} first")
+
+    existing = False
+    if create_branch:
+        if subprocess.run(["git", "check-ref-format", "--branch", name], capture_output=True).returncode:
+            raise Abort(f"{name} is not a valid branch name")
+        existing = work_git.ok("show-ref", "-q", "--verify", f"refs/heads/{name}")
+        wt = next((w for w in work_git.worktrees() if w["branch"] == name), None)
+        if wt:
+            raise Abort(f"the branch {name} is checked out in {wt['path']}")
+
+    # Each repo starts at the tip of the upstream branch it is based on here.
+    tips = []
+    for label, git, _ in repos:
+        upstream, _ = base_branch(git)
+        if not upstream:
+            raise Abort(f"the {label} repo has no common history with any origin branch")
+        say(f"[{label}] fetching origin/{upstream} ...")
+        git.live("fetch", "-q", "origin", upstream)
+        tips.append(upstream)
+
+    created, new_branch = [], False
+    try:
+        for (label, git, dest), upstream in zip(repos, tips):
+            if create_branch and label == work_label:
+                if existing:
+                    say(f"[{label}] creating {dest} on the existing branch {name} ...")
+                    git.live("worktree", "add", "-q", str(dest), name)
+                else:
+                    say(f"[{label}] creating {dest} on the new branch {name}, at origin/{upstream} ...")
+                    git.live("worktree", "add", "-q", "-b", name, str(dest), f"origin/{upstream}")
+                    new_branch = True
+            else:
+                say(f"[{label}] creating {dest} at origin/{upstream} ...")
+                git.live("worktree", "add", "-q", "--detach", str(dest), f"origin/{upstream}")
+            created.append((git, dest))
+
+        # An absolute $MOZCONFIG is the same file for all worktrees.
+        src, dst = mozconfig_path(root), mozconfig_path(target)
+        if src != dst and src.is_file():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+    except BaseException as e:
+        say(f"Creating {target} failed, removing what was created ...")
+        rollback(created, target, work_git if new_branch else None, name)
+        if isinstance(e, (Abort, KeyboardInterrupt)):
+            raise
+        raise Abort(f"{e}. Nothing was kept.") from None
+
+    say()
+    say(f"Created {target}")
+    for label, _, dest in repos:
+        # Detected again per repo: an existing branch (-b) may be based on
+        # another upstream branch than the checkout this was called from.
+        state = repo_state(dest)
+        say(f"  {label:<8} {state['branch']}, {state['where']}: {Git(dest).subject('HEAD')}")
+    say()
+    work_dir = next(d for label, _, d in repos if label == work_label)
+    say(f"The new worktree is at {work_dir}")
+    if not create_branch:
+        say("Create a branch before committing (git switch -c <branch>), or apply a")
+        say("revision with moz-phab patch, which creates its own branch.")
+    return 0
+
+
+def rollback(created, target, branch_git, name):
+    """Undo a half created worktree: the worktrees (comm/ first), the folder
+    and the branch, if it was created by this run."""
+    for git, dest in reversed(created):
+        if not git.ok("worktree", "remove", "--force", str(dest)):
+            shutil.rmtree(dest, ignore_errors=True)
+            git.forget_worktree(dest)
+    if target.exists():
+        shutil.rmtree(target, ignore_errors=True)
+    if branch_git:
+        branch_git.run("branch", "-D", name, check=False)
+
+
+# --- delete ----------------------------------------------------------------
+
+
+def mach_state_dirs(target):
+    """The folders mach keeps for this source dir in ~/.mozbuild/srcdirs/,
+    identified by their topsrcdir.txt."""
+    state = Path(os.environ.get("MOZBUILD_STATE_PATH") or Path.home() / ".mozbuild") / "srcdirs"
+    dirs = []
+    for d in state.glob("*") if state.is_dir() else []:
+        f = d / "topsrcdir.txt"
+        if f.is_file() and f.read_text().strip() == str(target):
+            dirs.append(d)
+    return dirs
+
+
+def cmd_delete(root, name, force):
+    git = Git(root)
+    comm_git = shared_comm(root)
+    drop_orphans(git, comm_git)
+    target = (Path(name) if "/" in name else root.parent / name).resolve()
+    comm = target / "comm"
+    wt = next((w for w in git.worktrees() if w["path"] == target), None)
+    if wt is None:
+        raise Abort(f"{target} is not a worktree of {git.main_worktree()}")
+    if target == git.main_worktree():
+        raise Abort(f"{target} is the original checkout, it cannot be deleted")
+    if is_inside(Path(os.getcwd()).resolve(), target):
+        raise Abort(f"you are inside {target}, run moz-worktree -d from another checkout")
+
+    if wt["prunable"]:
+        # The folder is gone (maybe just not mounted): only git and mach forget it.
+        git.forget_worktree(target)
+        if comm_git:
+            comm_git.forget_worktree(comm)
+        for d in mach_state_dirs(target):
+            shutil.rmtree(d)
+        say(f"The folder {target} was already gone. git and mach forgot about it now.")
+        return 0
+
+    if (comm / ".git").is_dir():
+        raise Abort(f"{comm} is a repository of its own, not a worktree. Delete it by hand.")
+
+    repos, comm_problem = repos_of(target, comm_git)
+    problems, branches = False, []
+    if comm_problem == COMM_BROKEN:
+        # Its files are there, but git cannot check them for uncommitted work.
+        problems = True
+        say(f"! {comm_problem}, its files cannot be checked for uncommitted changes")
+    for label, path in repos:
+        state = repo_state(path)
+        if state["branch"] != "detached":
+            branches.append(state["branch"])
+        for w in warnings(label, state):
+            problems = True
+            say(f"! {w}")
+    if problems and force:
+        say("! --force: this is lost with the deletion.")
+    elif problems:
+        raise Abort(
+            f"{target} was not deleted because of the above. Commit or stash changes, put "
+            "commits on a detached HEAD on a branch (git switch -c <name>), or use -f."
+        )
+
+    size = subprocess.run(["du", "-sh", str(target)], capture_output=True, text=True).stdout.split("\t")[0]
+    state_dirs = mach_state_dirs(target)
+    say("This deletes:")
+    say(f"  {target} ({size or 'size unknown'})")
+    for d in state_dirs:
+        say(f"  {d}")
+    if not ask("Delete?", False):
+        say("Aborted, nothing deleted.")
+        return 0
+
+    if ("comm", comm) in repos:
+        # --force twice: also when there are uncommitted changes or a lock.
+        comm_git.run("worktree", "remove", "--force", "--force", str(comm))
+    if comm_git:
+        comm_git.forget_worktree(comm)  # if a broken or missing comm/ is still registered
+    # This removes the whole folder, a broken comm/ included.
+    git.run("worktree", "remove", "--force", "--force", str(target))
+    for d in state_dirs:
+        shutil.rmtree(d)
+    if branches:
+        say(f"Deleted {target}. The branch(es) {', '.join(branches)} stay in the repository.")
+    else:
+        say(f"Deleted {target}.")
+    return 0
+
+
+# --- main ------------------------------------------------------------------
+
+
+def main(argv):
+    delete = create_branch = force = False
+    names = []
+    for a in argv:
+        if a in ("-h", "--help"):
+            print(__doc__.rstrip())
+            return 0
+        elif a == "-d":
+            delete = True
+        elif a in ("-b", "--create-branch"):
+            create_branch = True
+        elif a in ("-f", "--force"):
+            force = True
+        elif a.startswith("-"):
+            raise Abort(f"unknown argument {a}")
+        else:
+            names.append(a)
+    if len(names) > 1:
+        raise Abort(f"only one name expected, got {' '.join(names)}")
+    if delete and create_branch:
+        raise Abort("-d and -b cannot be combined")
+    if force and not delete:
+        raise Abort("-f only works with -d")
+    root = find_root()
+    if not names:
+        if delete or create_branch:
+            raise Abort("a name is needed")
+        return cmd_list(root)
+    if delete:
+        return cmd_delete(root, names[0], force)
+    return cmd_create(root, names[0], create_branch)
+
+
+if __name__ == "__main__":
+    run(main)
