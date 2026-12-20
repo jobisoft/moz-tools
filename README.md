@@ -80,6 +80,25 @@ moz-try --tests X5 --no-push     # show what mach would select, push nothing
 moz-try --sequential             # push a stack of patches one by one: 1, then 1-2, ..., then 1-N
 ```
 
+```
+$ moz-try --tests bct2,X5
+Checkout:   /home/john/Mozilla/source/main
+Try server: Thunderbird
+Branch:     bug-2027528-drag-api
+
+  1) select tasks via web interface
+  2) default
+       target: linux64 macosx64 win64
+       type:   debug opt
+       tests:  mochitest-thunderbird xpcshell
+  3) from arguments
+       target: linux64 macosx64 win64
+       type:   debug opt
+       tests:  bct2 X5
+
+Select 1-3 (ESC to abort):
+```
+
 ## moz-worktree
 
 List, create and delete worktrees of a Firefox checkout and its nested `comm/` checkout. A worktree is an additional checkout with its own files and its own objdir, so you can review a patch or start on another bug there without touching your ongoing work: no stashing, no branch switching, and all parallel checkouts can build and run tests at the same time. They all share the repository of the original checkout, so all branches and commits are available in each of them.
