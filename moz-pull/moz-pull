@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""moz-pull - update the Firefox repo and its nested comm/ repo to the tip of
+their upstream branch, with your local commits rebased on top.
+
+Usage: moz-pull [-n|--dry-run]
+  -n, --dry-run   fetch and report only, change nothing
+
+Works from anywhere inside a Firefox checkout or one of its worktrees, in the
+Firefox repo or in comm/. Both repos are updated, comm/ only if the checkout
+has one. Each is rebased onto the tip of the upstream branch its work is based
+on (main, beta, release or esrNNN), detected from the history. No branch is
+switched. Uncommitted changes are autostashed. On conflicts the rebase is
+aborted and that repo is left unchanged. A repo with an unfinished rebase,
+merge, cherry-pick or revert is skipped.
+"""
+
+import os
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+from moztools import Abort, Git, base_branch, find_root, run, say  # noqa: E402
+
+# Status codes of files with conflicts, see git status --porcelain.
+CONFLICTS = ("UU", "AA", "DD", "AU", "UA", "DU", "UD")
+
+# What git keeps while an operation is unfinished. Such a repo is skipped:
+# the rebase would fail, and the rebase --abort after a failed rebase would
+# throw away an unfinished rebase of the user.
+IN_PROGRESS = (
+    ("rebase-merge", "rebase"),
+    ("rebase-apply", "rebase"),
+    ("MERGE_HEAD", "merge"),
+    ("CHERRY_PICK_HEAD", "cherry-pick"),
+    ("REVERT_HEAD", "revert"),
+)
+
+
+def update_repo(path, label, dry):
+    """Fetch one repo and rebase it onto the tip of its upstream branch.
+    Returns False if something went wrong."""
+    git = Git(path)
+    say(f"[{label}] {path}")
+    for marker, op in IN_PROGRESS:
+        if Path(git.out("rev-parse", "--path-format=absolute", "--git-path", marker)).exists():
+            say(f"  ! a {op} is in progress, finish or abort it first: skipped")
+            return False
+    fetch = git.run("fetch", "-q", "origin", check=False)
+    if fetch.returncode:
+        say(f"  ! fetch failed: {fetch.stderr.strip()}")
+        return False
+    target, base = base_branch(git)
+    if not target:
+        say("  ! no common history with any origin branch (main, beta, release, esrNNN): skipped")
+        return False
+    say(f"  {git.branch() or 'detached HEAD'}: based on origin/{target}, base commit {git.subject(base)}")
+
+    new = int(git.out("rev-list", "--count", f"HEAD..origin/{target}"))
+    local = int(git.out("rev-list", "--count", f"origin/{target}..HEAD"))
+    if not new:
+        say(f"  already on top of origin/{target} ({local} local commit(s)): {git.subject('HEAD')}")
+        return True
+    say(f"  {new} new commit(s) on origin/{target}, {local} local commit(s) to rebase")
+    if dry:
+        return True
+    if not git.ok("rebase", "-q", "--autostash", f"origin/{target}"):
+        git.run("rebase", "--abort", check=False)
+        say(f"  ! rebase onto origin/{target} has conflicts, repo left unchanged. Rebase manually in {path}")
+        return False
+    if any(line[:2] in CONFLICTS for line in git.out("status", "--porcelain").splitlines()):
+        say(f"  ! rebased, but re-applying your uncommitted changes conflicted (they are safe in 'git stash'), resolve in {path}")
+        return False
+    say(f"  now at: {git.subject('HEAD')}")
+    return True
+
+
+def main(argv):
+    dry = False
+    for a in argv:
+        if a in ("-h", "--help"):
+            print(__doc__.rstrip())
+            return 0
+        if a in ("-n", "--dry-run"):
+            dry = True
+        elif a.startswith("-"):
+            raise Abort(f"unknown option {a}")
+        else:
+            raise Abort(f"unexpected argument {a} (cd into the checkout to update instead)")
+    root = find_root()
+    say(f"== {root}{' (dry run)' if dry else ''}")
+    ok = update_repo(root, "firefox", dry)
+    if (root / "comm" / ".git").exists():
+        ok = update_repo(root / "comm", "comm", dry) and ok
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    run(main)
