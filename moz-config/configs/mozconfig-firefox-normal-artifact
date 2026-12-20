@@ -1,0 +1,4 @@
+# name: Firefox, opt, artifact
+mk_add_options MOZ_OBJDIR=obj-ff-normal-artifact
+mk_add_options AUTOCLOBBER=1
+ac_add_options --enable-artifact-builds

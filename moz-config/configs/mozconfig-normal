@@ -1,0 +1,5 @@
+# name: Thunderbird, opt
+ac_add_options --enable-project=comm/mail
+mk_add_options MOZ_OBJDIR=obj-normal
+mk_add_options AUTOCLOBBER=1
+ac_add_options --with-ccache=sccache

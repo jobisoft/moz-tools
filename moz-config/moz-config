@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+"""moz-config - pick a mozconfig template and copy it to the checkout.
+
+Usage: moz-config
+
+Works from anywhere inside a Firefox checkout or one of its worktrees, in the
+Firefox repo or in comm/. The mozconfig goes to $MOZCONFIG if set, else to
+the Firefox root. The templates are the configs/mozconfig-* files, listed by
+the name in their "# name: ..." line. Type the number, ESC aborts.
+"""
+
+import filecmp
+import os
+import re
+import shutil
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+from moztools import Abort, choose, find_root, mozconfig_path, run, say  # noqa: E402
+
+TEMPLATES = Path(os.path.realpath(__file__)).parent / "configs"
+
+
+def main(argv):
+    for a in argv:
+        if a in ("-h", "--help"):
+            print(__doc__.rstrip())
+            return 0
+        raise Abort(f"unknown argument {a}")
+    root = find_root()
+    mozconfig = mozconfig_path(root)
+
+    templates = []
+    for f in TEMPLATES.glob("mozconfig-*"):
+        m = re.search(r"^#\s*name:\s*(.*)$", f.read_text(), re.M | re.I)
+        templates.append((m[1].strip() if m else f.name.removeprefix("mozconfig-"), f))
+    if not templates:
+        raise Abort(f"no templates (mozconfig-*) in {TEMPLATES}")
+    templates.sort(key=lambda t: t[0].casefold(), reverse=True)
+
+    say(f"Checkout: {root}")
+    say()
+    for n, (name, f) in enumerate(templates, 1):
+        # mark the template the current mozconfig is an exact copy of
+        mark = ">" if mozconfig.is_file() and filecmp.cmp(f, mozconfig, shallow=False) else " "
+        say(f"{mark} {n}) {name:<45} [{f.name}]")
+    say()
+    say(f"Current {mozconfig}:")
+    say("-" * 60)
+    say(mozconfig.read_text().rstrip() if mozconfig.is_file() else "(none)")
+    say("-" * 60)
+    say()
+    print(f"Select 1-{len(templates)} (ESC to abort): ", end="", flush=True)
+    n = choose(len(templates))
+    if n is None:
+        say("Aborted, nothing changed.")
+        return 0
+    f = templates[n - 1][1]
+    shutil.copyfile(f, mozconfig)
+    say(f"Copied {f.name} -> {mozconfig}")
+    return 0
+
+
+if __name__ == "__main__":
+    run(main)

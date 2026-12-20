@@ -1,0 +1,4 @@
+# name: Firefox, opt
+mk_add_options MOZ_OBJDIR=obj-ff-normal
+mk_add_options AUTOCLOBBER=1
+ac_add_options --with-ccache=sccache
