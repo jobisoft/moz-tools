@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>git setup: pull.rebase and git wip</title>
+<style>
+  :root {
+    --bg: #ffffff;
+    --panel: #f6f7f9;
+    --panel-2: #eceef2;
+    --fg: #16181d;
+    --muted: #5b6270;
+    --line: #d9dde4;
+    --accent: #0b5fa5;
+    --code-bg: #f0f2f5;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #14161a;
+      --panel: #1c1f25;
+      --panel-2: #23272f;
+      --fg: #e6e8ec;
+      --muted: #9aa3b2;
+      --line: #2e333c;
+      --accent: #6cb6ff;
+      --code-bg: #23272f;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 2rem 1.25rem 4rem;
+    background: var(--bg);
+    color: var(--fg);
+    font: 16px/1.55 -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  }
+  main { max-width: 1000px; margin: 0 auto; }
+  h1 { font-size: 1.8rem; margin: 0 0 .25rem; letter-spacing: -.01em; }
+  .sub { color: var(--muted); margin: 0 0 2rem; }
+  h2 {
+    font-size: 1.15rem;
+    margin: 2.5rem 0 .75rem;
+    padding-bottom: .35rem;
+    border-bottom: 1px solid var(--line);
+  }
+  h2 code { background: none; padding: 0; font-size: 1em; }
+  code, pre { font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace; }
+  code { background: var(--code-bg); padding: .1em .35em; border-radius: 4px; font-size: .9em; }
+  pre { margin: 0; background: none; padding: 0; }
+  pre code { background: none; padding: 0; }
+
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    margin: 0 0 .9rem;
+    overflow: hidden;
+  }
+  .cell { padding: .8rem 1rem; min-width: 0; overflow-x: auto; }
+  .cell code { background: none; padding: 0; font-size: .95em; white-space: pre; }
+  .note {
+    padding: .55rem 1rem .7rem;
+    background: var(--panel-2);
+    border-top: 1px solid var(--line);
+    color: var(--muted);
+    font-size: .88rem;
+  }
+  .note strong { color: var(--fg); font-weight: 600; }
+  ul { margin: .4rem 0 0; padding-left: 1.15rem; }
+  li { margin: .25rem 0; }
+  a { color: var(--accent); }
+
+  .egl {
+    font-size: .68rem;
+    letter-spacing: .08em;
+    text-transform: uppercase;
+    font-weight: 700;
+    color: var(--muted);
+    margin: .9rem 0 .35rem;
+  }
+  pre.eg {
+    background: var(--code-bg);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: .6rem .8rem;
+    overflow-x: auto;
+    font-size: .84rem;
+    line-height: 1.45;
+  }
+  details.script { border-top: 1px solid var(--line); }
+  details.script > summary {
+    cursor: pointer;
+    padding: .5rem 1rem;
+    font-size: .85rem;
+    font-weight: 600;
+    color: var(--accent);
+  }
+  details.script > summary:hover { background: var(--panel-2); }
+  details.script > .cell { border-top: 1px solid var(--line); font-size: .85rem; }
+  @media print { details.script > .cell { display: block; } }
+</style>
+</head>
+<body>
+<main>
+
+<h1>git setup</h1>
+<p class="sub">Two things worth setting up once: <code>git pull</code> that always rebases, and <code>git wip</code> to show your unpublished work.</p>
+
+<h2 id="pull-rebase"><code>git pull</code> always rebases</h2>
+<div class="card"><div class="cell"><pre><code>git config --global pull.rebase true</code></pre></div>
+  <div class="note">Without this, <code>git pull</code> refuses with <code>fatal: Need to specify how to reconcile divergent branches</code> as soon as your branch has local commits that upstream does not have. With it, <code>git pull</code> rebases your local commits on top of upstream instead of creating a merge commit. If you have no local commits, it simply fast-forwards. This works the same on <code>main</code> and on topic branches.</div>
+</div>
+
+<h2 id="git-wip"><code>git wip</code> - your unpublished work</h2>
+<div class="card"><div class="cell"><pre><code># save the script below as ~/.local/bin/git-wip, then:
+chmod +x ~/.local/bin/git-wip
+git config --global --unset alias.wip   # an old alias.wip would take precedence</code></pre></div>
+  <details class="script"><summary>Show the script</summary><div class="cell"><pre><code>#!/bin/sh
+# git wip [N] - show unpublished work on HEAD, in the style of "hg wip".
+#
+#   &gt;  in the left gutter: HEAD
+#   *  your commits (not on any remote-tracking branch)
+#   o  published commits, N of them (default 10), starting where your work
+#      branches off. Also the tip of origin/HEAD when it has moved past that
+#      point, with the skipped commits collapsed into a ":" line.
+
+n=10
+case "$1" in
+  [0-9]*) n=$1; shift ;;
+esac
+if [ $# -gt 0 ]; then
+  echo "usage: git wip [N]" &gt;&amp;2
+  exit 1
+fi
+
+git rev-parse -q --verify HEAD &gt;/dev/null || exit 0
+
+if [ -t 1 ]; then color=--color=always; else color=--color=never; fi
+fmt="%C(auto)%h%d %C(reset)%s %C(dim)- %an, %ar%C(reset)"
+ofmt="%H%x09o %C(auto)%h%d %C(reset)%s %C(dim)- %an, %ar%C(reset)"
+head=$(git rev-parse HEAD)
+tab=$(printf '\t')
+branch=$(git symbolic-ref -q HEAD)
+headrefs="--decorate-refs=HEAD${branch:+ --decorate-refs=$branch}"
+
+upstream=$(git symbolic-ref -q refs/remotes/origin/HEAD) ||
+  upstream=$(git rev-parse -q --verify --symbolic-full-name refs/remotes/origin/main)
+behind=0
+if [ -n "$upstream" ]; then
+  behind=$(git rev-list --count "HEAD..$upstream")
+fi
+
+line() {
+  git --no-pager log $color "$@"
+}
+
+upstream_column() {
+  [ "$behind" -gt 0 ] || return 0
+  printf '| o '
+  line -1 --decorate --decorate-refs="$upstream" --format="tformat:$fmt" "$upstream"
+  case "$behind" in
+    1) ;;
+    2) echo '| :  1 commit' ;;
+    *) printf '| :  %d commits\n' $((behind - 1)) ;;
+  esac
+  echo '|/'
+}
+
+{
+  if [ -n "$(git rev-list -1 HEAD --not --remotes)" ]; then
+    line --graph --decorate --decorate-refs=HEAD --decorate-refs=refs/heads/ \
+         --format="tformat:%H%x09$fmt" HEAD --not --remotes
+    base=$(git rev-list --boundary HEAD --not --remotes | sed -n 's/^-//p')
+    [ -n "$base" ] || exit 0
+    upstream_column
+    line -n "$n" --decorate $headrefs --format="tformat:$ofmt" $base
+  else
+    upstream_column
+    line -n "$n" --decorate $headrefs --format="tformat:$ofmt" HEAD
+  fi
+} | sed -e "/$head$tab/{s/$head$tab//;s/^/&gt;/;b" -e "}" \
+        -e "s/[0-9a-f]\{40,64\}$tab//" -e "s/^/ /"</code></pre></div></details>
+  <div class="note">The <code>hg wip</code> replacement. Too much logic for an alias, so it is a small script: git runs any executable named <code>git-wip</code> on your <code>PATH</code> as <code>git wip</code>. <code>git wip 20</code> shows 20 published commits instead of 10.
+  <ul>
+    <li><code>*</code> your commits (not reachable from any remote-tracking branch), <code>o</code> published commits, <code>:</code> published commits collapsed. A <code>&gt;</code> in the extra left column marks <code>HEAD</code>, so its own <code>*</code> or <code>o</code> stays visible.</li>
+    <li>Scoped to the branch you are on. Only <code>HEAD</code>'s own ancestry is walked, so switching branches changes what <code>git wip</code> shows. Unpushed commits sitting on some <em>other</em> local branch do not leak into the list just because that branch exists.</li>
+    <li>Where you branched off: if <code>origin/main</code> has moved on since, its tip is drawn in a second column that joins at your branch point, with the commits in between collapsed into one <code>:</code> line.</li>
+    <li>Labels only where they help: <code>HEAD</code> with its branch, other local branches inside your own commits (shows stacked branches), and <code>origin/main</code> on its tip. Published lines carry none.</li>
+    <li>A branch without commits of its own has the <code>&gt;</code> on a published <code>o</code> line: below the <code>|/</code> join when it is behind <code>origin/main</code>, otherwise on the first line.</li>
+    <li>Not shown, exactly as in hg: uncommitted changes and stashes.</li>
+    <li>Known limitation: a merge inside your own commits is drawn by git and does not line up with the <code>origin/main</code> column.</li>
+  </ul>
+  <p class="egl">What it looks like</p>
+  <pre class="eg"><code>&gt;* 6da65bfbaa9 (HEAD -&gt; bug-2075738) Fix the second thing - John Bieling, 2 minutes ago
+ * 78659d93cbc Fix the first thing - John Bieling, 1 hour ago
+ | o 9da98a7bd5e (origin/main) Bug 2076251 - Send smoke test email when a release is promoted - Evandro, 5 minutes ago
+ | :  19 commits
+ |/
+ o da90434a02f Bug 278176 - Only create NNTP servers for unknown hosts once the load passes security - Magnus Melin, 21 hours ago
+ o 4335fc5e797 Bug 278176 - Tighten up remote blocking for nntp. - Magnus Melin, 21 hours ago</code></pre></div>
+</div>
+
+</main>
+</body>
+</html>
