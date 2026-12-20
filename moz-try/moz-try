@@ -1,0 +1,420 @@
+#!/usr/bin/env python3
+"""moz-try - push the checkout you are in to try, via `mach try`.
+
+Usage: moz-try [--sequential] [--no-push] [--target <list>] [--type <list>]
+               [--tests <list>]
+  moz-try                                # menu only
+  moz-try --tests bct2,X5                # last menu entry: these tests
+  moz-try --tests X5 --no-push           # show the selection, push nothing
+  moz-try --sequential                   # one push per patch of the stack
+
+Options (lists comma separated):
+  --target  linux64 macosx64 macosx64-aarch64 win64 win32
+  --type    debug opt
+  --tests   suite names (mochitest-thunderbird, xpcshell, ...) or single
+            chunks: bctN (M and M-msix), XN. Never pushed empty.
+  --no-push Let mach calculate and print the selection, but push nothing.
+  --sequential
+            For a stack of local patches 1..N (not on any origin branch),
+            push 1, then 1-2, ..., then 1-N, each with the chosen selection.
+            The web interface is opened once, without pushing. Its task list
+            is then pushed for every patch, after checking that mach selects
+            exactly these tasks. The original branch is checked out again at
+            the end.
+
+Menu: 1 = select tasks via web interface, then presets/*, last = from
+arguments (if given).
+Presets: files with "target:", "type:" and "tests:" lines, "#" for
+comments. The preset "default" is required: every property not specified
+by the arguments or by the chosen preset is taken from it.
+
+Needs a clean working directory (uncommitted changes abort, untracked files
+are fine).
+
+Works from anywhere inside a Firefox checkout or one of its worktrees, in the
+Firefox repo or in comm/. The mozconfig ($MOZCONFIG if set, else
+<root>/mozconfig) picks the try server: Thunderbird runs ../mach from comm/,
+Firefox runs ./mach from the root.
+"""
+
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+from moztools import Abort, Git, choose, find_root, mozconfig_path, run, say  # noqa: E402
+
+SCRIPT_DIR = Path(os.path.realpath(__file__)).parent
+PRESETS = SCRIPT_DIR / "presets"
+DEFAULT = PRESETS / "default"
+KEYS = ("target", "type", "tests")
+
+# The line mach prints (with --no-push) right before the JSON of the
+# calculated try_task_config, see tools/tryselect/push.py.
+CONFIG_MARKER = "Calculated try_task_config.json:"
+
+
+# --- arguments -------------------------------------------------------------
+
+
+def parse_args(argv):
+    """Return (properties given on the command line, sequential, no_push)."""
+    props, sequential, no_push = {}, False, False
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        name = a.split("=", 1)[0]
+        if a in ("-h", "--help"):
+            print(__doc__.rstrip())
+            sys.exit(0)
+        elif a == "--sequential":
+            sequential = True
+        elif a == "--no-push":
+            no_push = True
+        elif name in ("--target", "--type", "--tests"):
+            if "=" in a:
+                props[name[2:]] = a.split("=", 1)[1]
+            else:
+                if i + 1 >= len(argv):
+                    raise Abort(f"{a} needs a value")
+                i += 1
+                props[name[2:]] = argv[i]
+        else:
+            raise Abort(f"unknown argument {a}")
+        i += 1
+    return {k: split_list(v) for k, v in props.items()}, sequential, no_push
+
+
+def split_list(value):
+    """A list value: separated by commas and/or whitespace."""
+    return value.replace(",", " ").split()
+
+
+# --- checkout and project --------------------------------------------------
+
+
+def detect_project(root):
+    """Firefox or Thunderbird try, decided by the mozconfig. mach only pushes
+    to try-comm-central if the mozconfig builds comm/mail AND mach runs inside
+    comm/. Returns (project, run_dir, mach)."""
+    mozconfig = mozconfig_path(root)
+    if mozconfig.is_file() and re.search(
+        r"^\s*ac_add_options\s+--enable-project=comm/",
+        mozconfig.read_text(errors="replace"),
+        re.M,
+    ):
+        if not (root / "comm").is_dir():
+            raise Abort(f"{mozconfig} builds Thunderbird, but {root} has no comm/ repository")
+        return "Thunderbird", root / "comm", "../mach"
+    return "Firefox", root, "./mach"
+
+
+def local_stack(git):
+    """The local patches, oldest first: the commits not on any origin branch."""
+    if git.out("rev-list", "--merges", "HEAD", "--not", "--remotes=origin"):
+        raise Abort(
+            f"the stack in {git.repo} contains merge commits, --sequential needs a linear stack"
+        )
+    stack = git.out(
+        "rev-list", "--reverse", "--topo-order", "HEAD", "--not", "--remotes=origin"
+    ).split()
+    if not stack:
+        raise Abort(f"no local patches in {git.repo}, nothing to push sequentially")
+    return stack
+
+
+# --- presets and properties ------------------------------------------------
+
+
+def read_preset(path):
+    """The properties a preset file sets."""
+    props = {}
+    for line in path.read_text().splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        key, _, value = line.partition(":")
+        key = key.strip()
+        if key not in KEYS:
+            raise Abort(f"unknown property '{key}' in {path}")
+        props[key] = split_list(value)
+    return props
+
+
+def resolve(base, *overlays):
+    """The default preset, overlaid by a preset and/or the arguments."""
+    res = {k: base.get(k, []) for k in KEYS}
+    for o in overlays:
+        res.update(o)
+    return res
+
+
+def describe(res):
+    """The resolved properties, one per line, indented below a menu entry."""
+    return "".join(f"\n       {k + ':':<7} {' '.join(res[k]) or '-'}" for k in KEYS)
+
+
+# --- translation into fzf queries ------------------------------------------
+
+# The fzf terms selecting the test tasks of a build platform. Test platforms
+# are named differently (test-linux2404-64, test-macosx1470-64,
+# test-macosx1500-aarch64-vms, test-windows11-64-25h2, ...): "'-64" matches
+# the 64-bit x86 ones, which excludes "aarch64".
+TEST_TERMS = {
+    "linux64": "^test-linux '-64",
+    "macosx64": "^test-macosx '-64",
+    "macosx64-aarch64": "^test-macosx 'aarch64",
+    "win64": "^test-windows '-64",
+    "win32": "^test-windows '-32",
+}
+
+
+def suite_terms(entry):
+    """The fzf terms (OR'ed) selecting one entry of the tests property: a
+    suite name selects all its chunks, variants included
+    (mochitest-thunderbird also covers mochitest-thunderbird-msix). A single
+    chunk is selected by its Treeherder symbol: bctN means M(bctN) and
+    M-msix(bctN), XN means X(XN). Suffix terms are exact in fzf, so
+    "xpcshell-5$" does not match xpcshell-15."""
+    if m := re.fullmatch(r"bct(\d+)", entry, re.I):
+        n = m[1]
+        return f"mochitest-thunderbird-{n}$ | mochitest-thunderbird-msix-{n}$"
+    if m := re.fullmatch(r"x(\d+)", entry, re.I):
+        return f"xpcshell-{m[1]}$"
+    if (
+        re.fullmatch(r"[a-z][a-z0-9-]*[a-z0-9]", entry)
+        and not re.search(r"-\d+$", entry)
+        and entry.lower() != "bct"
+    ):
+        return f"'{entry}"
+    return None
+
+
+def queries(res, what):
+    """Translate resolved properties into fzf queries: per target one for its
+    builds and one for its tests. fzf syntax: space = AND, | = OR between
+    neighbouring terms, ' = exact, ^/$ = anchored."""
+    if not res["target"]:
+        raise Abort(f"{what} has no target")
+    if not res["type"]:
+        raise Abort(f"{what} has no type")
+    for t in res["type"]:
+        if t not in ("debug", "opt"):
+            raise Abort(f"unknown type '{t}' in {what}")
+    build_types = " | ".join(f"/{t}$" for t in res["type"])
+    test_types = " | ".join(f"'/{t}-" for t in res["type"])
+    suites = []
+    for x in res["tests"]:
+        terms = suite_terms(x)
+        if terms is None:
+            raise Abort(f"unknown test '{x}' in {what}")
+        suites.append(terms)
+    result = []
+    for t in res["target"]:
+        if t not in TEST_TERMS:
+            raise Abort(f"unknown target '{t}' in {what}")
+        result.append(f"^build-{t}/ {build_types}")
+        if suites:
+            result.append(f"{TEST_TERMS[t]} {test_types} {' | '.join(suites)}")
+    return result
+
+
+def fuzzy_command(qs):
+    # Without --show-chunk-numbers, mach hands fzf one "-*" pattern per suite
+    # instead of the chunks, so single chunks (bct2, X5) could not match.
+    cmd = ["fuzzy", "--show-chunk-numbers"]
+    for q in qs:
+        cmd += ["-q", q]
+    return cmd
+
+
+# --- running mach ----------------------------------------------------------
+
+
+def show_try(mach, run_dir, cmd):
+    """Print the mach command about to run. A long list of exact task queries
+    (from the web interface) is summarized."""
+    exact = [a for a in cmd if a.startswith("^") and a.endswith("$") and " " not in a]
+    if len(exact) > 3:
+        rest = [a for a in cmd if a not in exact and a != "-q"]
+        line = f"  {mach} try {shlex.join(rest)} -q '^<task>$' (x{len(exact)})"
+    else:
+        line = f"  {mach} try {shlex.join(cmd)}"
+    say(f"Running in {run_dir}:")
+    say(line)
+    say()
+
+
+def run_try(mach, run_dir, cmd):
+    """Run mach try. Its output goes straight to the terminal."""
+    show_try(mach, run_dir, cmd)
+    return subprocess.run([mach, "try", *cmd], cwd=run_dir).returncode
+
+
+def capture_try(mach, run_dir, cmd, echo):
+    """Run mach try and return (exit code, output). With echo, the output is
+    also shown live (the web interface prints its URL)."""
+    p = subprocess.Popen(
+        [mach, "try", *cmd],
+        cwd=run_dir,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        # mach is Python: unbuffered, so the output shows up while it runs
+        env={**os.environ, "PYTHONUNBUFFERED": "1"},
+    )
+    lines = []
+    for line in p.stdout:
+        lines.append(line)
+        if echo:
+            print(line, end="", flush=True)
+    return p.wait(), "".join(lines)
+
+
+def parse_config(output):
+    """The try_task_config mach printed after CONFIG_MARKER (with --no-push),
+    as (task labels, artifact builds), or None if there is none."""
+    pos = output.rfind(CONFIG_MARKER)
+    if pos < 0:
+        return None
+    try:
+        config, _ = json.JSONDecoder().raw_decode(output[pos + len(CONFIG_MARKER) :].lstrip())
+    except ValueError:
+        return None
+    if config.get("version") == 2:
+        config = config.get("parameters", {}).get("try_task_config", {})
+    tasks = config.get("tasks")
+    if not isinstance(tasks, list):
+        return None
+    return tasks, bool(config.get("use-artifact-builds"))
+
+
+# --- main ------------------------------------------------------------------
+
+
+def main(argv):
+    arg_props, sequential, no_push = parse_args(argv)
+
+    root = find_root()
+    project, run_dir, mach = detect_project(root)
+    git = Git(run_dir)
+    # Always refuse uncommitted changes, also with --no-push: what is shown
+    # must be what would be pushed. Untracked files are fine, as for mach.
+    if git.out("status", "--porcelain", "--untracked-files=no"):
+        raise Abort(f"uncommitted changes in {run_dir}: commit or stash them first")
+    stack = local_stack(git) if sequential else []
+
+    if not DEFAULT.is_file():
+        raise Abort(f"the default preset is missing: {DEFAULT}")
+    base = read_preset(DEFAULT)
+
+    # Menu entries: (kind, label, (resolved properties, name for messages)).
+    # 1 is the web interface, then the presets in file name order, and last
+    # the selection from the arguments, if any.
+    entries = [("chooser", "select tasks via web interface", None)]
+    for f in sorted(PRESETS.iterdir()):
+        if f.is_file():
+            res = resolve(base, read_preset(f))
+            entries.append(("preset", f.name + describe(res), (res, str(f))))
+    if arg_props:
+        res = resolve(base, arg_props)
+        queries(res, "the arguments")
+        entries.append(("args", "from arguments" + describe(res), (res, "the arguments")))
+
+    branch = git.branch() or "detached HEAD at " + git.out("rev-parse", "--short", "HEAD")
+    say(f"Checkout:   {root}")
+    say(f"Try server: {project}")
+    say(f"Branch:     {branch}")
+    if no_push:
+        say("Mode:       --no-push, nothing is pushed")
+    if sequential:
+        say(f"Sequential: {len(stack)} pushes, push k contains patches 1-k:")
+        for k, sha in enumerate(stack, 1):
+            say(f"              {k}. {git.subject(sha)}")
+    say()
+    for n, (_, label, _) in enumerate(entries, 1):
+        say(f"  {n}) {label}")
+    say()
+    print(f"Select 1-{len(entries)} (ESC to abort): ", end="", flush=True)
+    n = choose(len(entries))
+    if n is None:
+        say("Aborted, nothing pushed.")
+        return 0
+    kind, _, data = entries[n - 1]
+
+    cmd = None
+    if kind != "chooser":
+        res, what = data
+        qs = queries(res, what)
+        # Final check: never push builds without any tests.
+        if not res["tests"]:
+            raise Abort(f"no tests selected in {what}, nothing pushed")
+        cmd = fuzzy_command(qs)
+    extra = ["--no-push"] if no_push else []
+
+    if not sequential:
+        cmd = (cmd or ["chooser"]) + extra
+        show_try(mach, run_dir, cmd)
+        os.chdir(run_dir)
+        os.execv(mach, [mach, "try", *cmd])
+
+    return run_sequential(git, stack, mach, run_dir, cmd, extra, no_push)
+
+
+def run_sequential(git, stack, mach, run_dir, cmd, extra, no_push):
+    expected = None
+    if cmd is None:
+        # The web interface, opened once and without pushing: mach prints the
+        # selection, which is then pushed for every patch as exact task names,
+        # with the artifact state of the web page passed explicitly.
+        say()
+        say("=== Select the tasks in the web interface (this step pushes nothing)")
+        show_try(mach, run_dir, ["chooser", "--no-push"])
+        code, output = capture_try(mach, run_dir, ["chooser", "--no-push"], echo=True)
+        parsed = parse_config(output) if code == 0 else None
+        if not parsed or not parsed[0]:
+            raise Abort("no task selection received from the web interface, nothing pushed")
+        tasks, artifact = parsed
+        expected = set(tasks)
+        cmd = fuzzy_command(f"^{t}$" for t in sorted(expected))
+        cmd.append("--artifact" if artifact else "--no-artifact")
+        say(f"Selected {len(expected)} tasks{', artifact builds' if artifact else ''}.")
+
+    orig_branch, orig_head = git.branch(), git.out("rev-parse", "HEAD")
+    try:
+        for k, sha in enumerate(stack, 1):
+            say()
+            say(f"=== Push {k}/{len(stack)}: patches 1-{k}, {git.subject(sha)}")
+            git.run("checkout", "-q", "--detach", sha)
+            if expected is not None and not no_push:
+                # mach must select exactly the tasks from the web interface.
+                code, output = capture_try(mach, run_dir, cmd + ["--no-push"], echo=False)
+                parsed = parse_config(output) if code == 0 else None
+                if not parsed:
+                    say(output)
+                    raise Abort(f"could not check the selection for push {k}, stopping")
+                got = set(parsed[0])
+                if got != expected:
+                    for t in sorted(expected - got):
+                        say(f"  missing: {t}")
+                    for t in sorted(got - expected):
+                        say(f"  extra:   {t}")
+                    raise Abort(f"mach would not push the selected tasks for push {k}, stopping")
+                say(f"Checked: mach selects exactly the {len(expected)} tasks.")
+            if run_try(mach, run_dir, cmd + extra) != 0:
+                raise Abort(f"push {k}/{len(stack)} failed, stopping")
+    finally:
+        if orig_branch:
+            git.run("checkout", "-q", orig_branch)
+        else:
+            git.run("checkout", "-q", "--detach", orig_head)
+        say(f"Checked out {orig_branch or orig_head} again.")
+    return 0
+
+
+if __name__ == "__main__":
+    run(main)
